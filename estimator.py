@@ -37,9 +37,17 @@ Fitting that matrix instead means pinning 65,536 numbers with a few thousand sam
 measurements are unambiguous about how that ends: widening the fitted basis raised the in-fit
 R^2 to its maximum (0.602) while making the answer WORSE than applying no correction at all
 (116% of plain). Error in C is added straight into the estimate. So C_jac supplies the shape
-for free and the data is only asked to pay for the deviation from it, via a ridge centred on
-C_jac rather than on zero. Every block that was FITTED made things worse (+v^2 116%, +|z|
-118%, +z^2 116%); the two things that helped were both COMPUTED.
+for free and the data is only asked to pay for the deviation from it. Every block that was
+FITTED made things worse (+v^2 116%, +|z| 118%, +z^2 116%); the two things that helped were
+both COMPUTED.
+
+AND THE DEVIATION IS ONE CHANNEL WIDE. Ridging the full matrix toward C_jac reached 78.3% --
+better, but it only leans on the magnitude of 65,536 exchange channels without reducing how
+many there are. Restricting the fitted part to a rank-k correction and sweeping k with
+everything else identical puts the minimum at k=1 (67.7%), monotone above it, converging back
+to the unrestricted matrix at k=256 (75.1%). One shared variable between cells is not a
+compromise between the two ends -- it beats both, and it is the only arm here that improved by
+REMOVING freedom instead of regularising it. See _corrected() for the full sweep.
 
 A biased C costs nothing here: a control variate is unbiased for any coefficient matrix,
 because the term subtracted has exactly zero mean. C only sets how much variance comes off. So
@@ -62,7 +70,7 @@ from whestbench import BaseEstimator, SetupContext
 from whestbench.domain import MLP
 
 _RECURRENCE_ALPHA = 0.05        # two-term variance recurrence, swept on the mini split
-_RIDGE_TAU = 1.0                # ridge toward C_jac; swept 0 -> inf, flat minimum near 1
+_SHARED_CHANNELS = 1            # rank of the fitted correction: k swept 0..256, min at 1
 _BLEND_W = 0.09                 # analytic share, fit leave-one-MLP-out
 _FLOOR_FRACTION = 0.10          # the discount floor: score multiplier stops falling here
 _SAFETY = 0.97                  # land just under the floor, not on the wrong side of it
@@ -172,6 +180,27 @@ class Estimator(BaseEstimator):
 
         Folds are cut on the antithetic PAIR id, never between partners, so each fold keeps
         the exact-zero-mean property that makes odd columns vanish.
+
+        THE COEFFICIENT IS THE PRIOR PLUS EXACTLY ONE SHARED CHANNEL. Each output cell gets
+        its own bounded rule for free from the closed-form Jacobian; the only thing the
+        samples are asked to supply is a single rank-one exchange between cells. Sweeping
+        that channel count k with everything else held identical:
+
+            k=0   closed form      76.2% of plain MC
+            k=1                    67.7%      <- minimum
+            k=2                    69.4%
+            k=4                    72.0%
+            k=8                    73.6%
+            k=16                   74.3%
+            k=32                   74.8%
+            k=64                   75.0%
+            k=256 unrestricted     75.1%
+
+        Monotone above k=1 and converging to the unrestricted matrix. One shared variable is
+        not a compromise between "no correction" and "fit everything" -- it beats both ends,
+        and it is the first arm that improved by REMOVING freedom rather than by regularising
+        it. Ridging the full matrix toward the same prior only reached 78.3%, because ridging
+        leans on the magnitude of 65,536 channels without reducing how many there are.
         """
         pair = fnp.arange(n) % (n // 2)
         est = fnp.zeros(f.shape[1])
@@ -186,8 +215,17 @@ class Estimator(BaseEstimator):
             S = Bc.T @ Bc / m
             G = Bc.T @ fc / m
             scale = fnp.trace(S) / S.shape[0]
-            ridge = _RIDGE_TAU * scale
-            C = fnp.linalg.solve(S + ridge * fnp.eye(S.shape[0]), G + ridge * prior)
+
+            # whiten, so "one channel" counts a genuine exchange direction rather than
+            # whichever coordinate happens to carry the largest scale
+            evals, evecs = fnp.linalg.eigh(S + 1e-8 * scale * fnp.eye(S.shape[0]))
+            inv_sqrt = evecs @ (fnp.diag(fnp.maximum(evals, 1e-12) ** -0.5) @ evecs.T)
+
+            residual = inv_sqrt @ (G - S @ prior)   # what the closed form cannot explain
+            U, sv, Vt = fnp.linalg.svd(residual, full_matrices=False)
+            C = prior + inv_sqrt @ (U[:, :_SHARED_CHANNELS] * sv[:_SHARED_CHANNELS]) \
+                @ Vt[:_SHARED_CHANNELS]
+
             est = est + (fnp.mean(f[te], axis=0) - fnp.mean(B[te], axis=0) @ C) / 2.0
         return est
 
