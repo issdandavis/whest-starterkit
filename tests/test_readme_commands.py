@@ -6,6 +6,7 @@ This excludes blocks like `git clone`, `gh release`, etc. that can't run in CI.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -24,11 +25,18 @@ def _readme_test_blocks() -> list[str]:
     return [block.strip() for block in FENCE_RE.findall(text)]
 
 
+def _shell_command(block: str) -> list[str]:
+    """Use the host shell so Windows tests do not silently run inside WSL."""
+    if os.name == "nt":
+        return ["cmd.exe", "/d", "/s", "/c", block.replace("\n", " && ")]
+    return ["bash", "-euo", "pipefail", "-c", block]
+
+
 @pytest.mark.parametrize("block", _readme_test_blocks())
 def test_readme_bash_test_block_runs_cleanly(block: str):
     """Run each ```bash-test fenced block as a shell script. Non-zero exit = test fails."""
     result = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", block],
+        _shell_command(block),
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
